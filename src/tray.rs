@@ -21,9 +21,13 @@ pub fn enable(app: &AppHandle) {
         if handle.tray_by_id(ID).is_some() {
             return;
         }
-        let _ = TrayIconBuilder::with_id(ID)
-            .icon(icon)
-            .icon_as_template(template)
+        let builder = TrayIconBuilder::with_id(ID);
+        let builder = if template {
+            builder.icon_templated(icon)
+        } else {
+            builder.icon(icon)
+        };
+        let _ = builder
             .tooltip("CASE — Claude Account Switcher Engine")
             .show_menu_on_left_click(true)
             // Rebuilt as the pointer arrives, so running state is current when
@@ -53,8 +57,11 @@ pub fn reload(app: &AppHandle) {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(tray) = handle.tray_by_id(ID) {
-                let _ = tray.set_icon(Some(icon));
-                let _ = tray.set_icon_as_template(template);
+                let _ = if template {
+                    tray.set_icon_templated(Some(icon))
+                } else {
+                    tray.set_icon(Some(icon))
+                };
             }
         });
     });

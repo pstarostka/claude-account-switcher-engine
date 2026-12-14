@@ -149,16 +149,20 @@ function avatar (a, size = 36, live = false) {
 const usagePeak = u => (u ? Math.max(u.fh, u.sd) : 0)
 const level = p => (p >= 90 ? 'danger' : p >= 75 ? 'warn' : 'accent')
 
+const STALE_NOTE = 'Claude only records usage while its usage menu has been opened in the last day.'
+
 function usageTip (u) {
   const when = u.age < 90000 ? 'just now' : fmtAgo(u.at)
+  if (u.stale) return `No recent plan usage reading, the last was ${when}. ${STALE_NOTE}`
   return `Plan usage as of ${when}: ${u.fh}% of the 5-hour limit, ${u.sd}% of the weekly one.`
 }
 
 /** Two rings: the five-hour limit outside, the weekly one inside. */
 function usageRing (u) {
+  const stale = !!(u && u.stale)
   const peak = usagePeak(u)
   const s = svg('svg', { width: 28, height: 28, viewBox: '0 0 28 28', 'aria-hidden': 'true' })
-  for (const [r, v] of [[12, u ? u.fh : 0], [7, u ? u.sd : 0]]) {
+  for (const [r, v] of [[12, u && !stale ? u.fh : 0], [7, u && !stale ? u.sd : 0]]) {
     const c = 2 * Math.PI * r
     s.append(svg('circle', { cx: 14, cy: 14, r, fill: 'none', class: 'ring-track', 'stroke-width': 3 }))
     if (v > 0) {
@@ -166,11 +170,11 @@ function usageRing (u) {
     }
   }
   return h('span', {
-    class: 'usage',
+    class: stale ? 'usage stale' : 'usage',
     role: 'img',
     title: u ? usageTip(u) : null,
     'aria-label': u ? usageTip(u) : 'No plan usage recorded yet'
-  }, s, h('span', { class: `pct ${peak >= 75 ? level(peak) : ''}` }, u ? `${peak}%` : '—'))
+  }, s, h('span', { class: `pct ${peak >= 75 && !stale ? level(peak) : ''}` }, u && !stale ? `${peak}%` : '—'))
 }
 
 // ------------------------------------------------------------ formatting ---

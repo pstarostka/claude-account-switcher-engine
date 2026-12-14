@@ -47,9 +47,11 @@ back. Deleting asks you to type the account's name, and says how much it frees.
 
 The ring beside each account is **plan usage**: the five-hour limit outside, the
 weekly one inside, turning amber past 75% and red past 90%. Hover for both
-figures. Claude records this itself every five minutes in
+figures. Claude records this itself every 5–15 minutes in
 `plan-usage-history.json`; CASE only reads it, and says "as of" rather than
-pretending to be live.
+pretending to be live. Claude only records while its own usage menu has been
+opened in the last day, so a reading older than an hour is shown as a dimmed
+ring and "no recent reading", not as a figure.
 
 **Settings** (`⌘,`) is a window of its own, in sections: General, Shortcut,
 Menu bar & Dock, Updates, Sessions & data, About.
@@ -141,7 +143,7 @@ bridge and the Rust commands to the same names.
 
 ## How it works
 
-> Verified against **Claude Desktop 1.34493.1** on macOS 26. Everything below is
+> Verified against **Claude Desktop 19.9903.1** on macOS 27. Everything below is
 > internal detail of another app, observed on disk — it can change with any
 > Claude update. If something here stops matching, trust the app, not this file.
 
@@ -384,11 +386,12 @@ Personal  10 index backups                     Show
 - **Index backups.** Every launch snapshots the profile's session index to
   CASE's own `session-index-backups/`, keeping
   the last 10. About 26 KB each.
-- **Failure detection.** Reads the profile's `main.log` for
+- **Failure detection.** Reads `main.log` and the `main1.log`, `main2.log`, …
+  Claude rotates it into (up to 32 MB in all, newest first) for
   `Failed to save session`, and checks whether the index is writable *now* — so a
   fixed problem reads as history instead of warning for ever.
 - **Background watching.** The main process rescans every 2 minutes — a scan
-  costs ~50 ms — so a failure is caught within minutes rather than whenever you
+  costs a few hundred ms — so a failure is caught within minutes rather than whenever you
   next look. New problems raise a badge — on the Dock icon, or as a taskbar
   overlay — and a notification even while the launcher is hidden; clicking the
   notification opens this panel. A continuing
@@ -397,17 +400,24 @@ Personal  10 index backups                     Show
 - **Lost session recovery.** The app logs every `Mapping internal session
   local_X to CLI session Y` pairing. A mapping with no index entry means a
   desktop session whose transcript survived but whose entry did not. **Restore**
-  rebuilds it. Restart the account for it to appear in Claude.
+  rebuilds it. Restart the account for it to appear in Claude. A session the app
+  logged deleting (`Deleted session local_X`) is gone on purpose and is not offered.
+  The rebuilt entry asks before acting (`permissionMode` `default`, no Chrome
+  permission override) rather than inheriting the wide-open settings Claude may
+  give a new session; its model comes from the transcript, else from the newest
+  entry in the same index.
 
 A mapping whose internal id is already indexed is skipped — one desktop session
 spans several transcripts as it compacts, and those earlier segments are not lost.
 
 > **Since Claude 1.34493.1** only the default account has a log of its own. Every
 > profile writes to the shared `~/Library/Logs/Claude/main.log`, and its lines
-> carry nothing that says which account produced them. Failure detection and lost
-> session recovery therefore report nothing for non-default accounts, rather than
-> risk calling another account's entire history lost. Index backups and the
-> writability check read the profile directly and are unaffected.
+> carry nothing that says which account produced them. Non-default accounts
+> therefore report nothing from the log. The default account reads the shared
+> log but ignores any mapping whose id is in another account's index, so a
+> neighbour's sessions are not called lost. A mapping in nobody's index cannot be
+> attributed and is still assumed to be the default account's. Index backups and
+> the writability check read the profile directly and are unaffected.
 
 Everything here is additive: it reads Claude's data, copies it, and creates
 missing entries. It never edits or deletes anything of Claude's.

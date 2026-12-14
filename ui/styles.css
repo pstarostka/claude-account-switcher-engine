@@ -211,6 +211,7 @@ kbd {
 .usage .pct { width: 32px; font-size: 12px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
 .usage .pct.warn { color: var(--warn); }
 .usage .pct.danger { color: var(--danger); }
+.usage.stale { opacity: 0.55; }
 .ring-track { stroke: var(--track); }
 .ring-accent { stroke: var(--accent); }
 .ring-warn { stroke: var(--warn); }

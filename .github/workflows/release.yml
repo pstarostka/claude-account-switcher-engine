@@ -22,7 +22,7 @@ jobs:
           - { os: windows-latest, tag: win }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -118,7 +118,7 @@ jobs:
           Write-Host "version: $ver"
           if (-not $ver.StartsWith($env:VERSION)) { throw "version mismatch: $ver vs $env:VERSION" }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.tag }}
           path: out/*.zip*
@@ -132,11 +132,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0        # release notes are generated from history
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

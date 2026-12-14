@@ -362,8 +362,14 @@ function usageCard (u) {
     h('div', { class: 'top' }, h('span', {}, label), h('b', { class: `help ${v >= 75 ? level(v) : ''}` }, `${v}%`)),
     h('div', { class: `bar ${v >= 75 ? level(v) : ''}`, role: 'progressbar', 'aria-label': label, 'aria-valuenow': v, 'aria-valuemin': 0, 'aria-valuemax': 100 },
       h('span', { style: { width: `${v}%` } })))
+  const when = u.age < 90000 ? 'just now' : fmtAgo(u.at)
+  if (u.stale) {
+    return h('section', { class: 'card usage-card', 'aria-label': 'Plan usage' },
+      h('div', { class: 'usage-line' }, h('div', { class: 'top' }, h('b', {}, 'Plan usage'), h('span', { class: 'help' }, `no reading since ${when}`))),
+      h('p', { class: 'help' }, STALE_NOTE))
+  }
   return h('section', { class: 'card usage-card', 'aria-label': 'Plan usage' },
-    h('div', { class: 'usage-line' }, h('div', { class: 'top' }, h('b', {}, 'Plan usage'), h('span', { class: 'help' }, `as of ${u.age < 90000 ? 'just now' : fmtAgo(u.at)}`))),
+    h('div', { class: 'usage-line' }, h('div', { class: 'top' }, h('b', {}, 'Plan usage'), h('span', { class: 'help' }, `as of ${when}`))),
     line('5-hour limit', u.fh),
     line('Weekly limit', u.sd))
 }
@@ -676,7 +682,7 @@ async function pullStatus () {
     S.accounts = S.accounts.map(a => {
       const s = by.get(a.id)
       if (!s) return a
-      if (a.running !== s.running || a.sessions !== s.sessions || a.exists !== s.exists || usagePeak(a.usage) !== usagePeak(s.usage)) changed = true
+      if (a.running !== s.running || a.sessions !== s.sessions || a.exists !== s.exists || usagePeak(a.usage) !== usagePeak(s.usage) || !!(a.usage && a.usage.stale) !== !!(s.usage && s.usage.stale)) changed = true
       return { ...a, ...s }
     })
     if (changed && S.view === 'list' && !S.panel) renderRows()

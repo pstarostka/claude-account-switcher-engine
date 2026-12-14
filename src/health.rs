@@ -267,8 +267,12 @@ static FAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\S+ \S+) \[error\] Failed to save session (local_[0-9a-f-]+): (.+)$").unwrap()
 });
 
+static DELETED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\] Deleted session (local_[0-9a-f-]+)").unwrap());
+
 struct Failure {
     at: String,
+    session: String,
     reason: String,
 }
 
@@ -276,8 +280,38 @@ struct Log {
     /// cliSessionId → localId, in the order the log first named each.
     mappings: Vec<(String, String)>,
     failures: Vec<Failure>,
+    /// Internal ids the app logged deleting on purpose — gone by choice, not lost.
+    deleted: HashSet<String>,
     file: PathBuf,
     exists: bool,
+}
+
+/// Total bytes read across a log and its rotated siblings, so a scan stays fast
+/// however many rotations Claude keeps.
+const LOG_BUDGET: u64 = 32 * 1024 * 1024;
+
+/// `main.log` followed by whichever `main1.log`, `main2.log`, … sit beside it, in
+/// numeric order — newest rotation first.
+fn log_files(main: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem), Some(ext)) = (main.parent(), main.file_stem(), main.extension())
+    else {
+        return vec![main.to_owned()];
+    };
+    let (stem, ext) = (stem.to_string_lossy(), ext.to_string_lossy());
+    let mut rotated: Vec<(u32, PathBuf)> = read_dir(dir)
+        .filter_map(|e| {
+            let n = name(&e)
+                .strip_prefix(&*stem)?
+                .strip_suffix(&format!(".{ext}"))?
+                .parse()
+                .ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    rotated.sort();
+    std::iter::once(main.to_owned())
+        .chain(rotated.into_iter().map(|(_, p)| p))
+        .collect()
 }
 
 /// The app logs every internal-session → CLI-session pairing. That log is the
@@ -286,24 +320,52 @@ struct Log {
 fn read_log(profile: &Path, places: &Places) -> Log {
     // Profiles launched with CLAUDE_USER_DATA_DIR got a log of their own at
     // <profile>/Logs. Claude 1.34493.1 drops that variable, so accounts started
-    // under --user-data-dir write to the shared log instead and this finds
-    // nothing for them. That silence is the right answer, not a gap: only the
-    // default profile may fall back to the shared log, because for any other one
-    // reading it would report every session in there as this account's, none of
-    // them in this account's index — the whole of someone else's history called
-    // lost.
+    // under --user-data-dir write to the shared log instead — which is why this
+    // finds nothing for them. Only the default profile falls back to the shared
+    // log, and even there its lines are not all the default account's: every other
+    // account writes into it too. scan_account removes those by their index entries.
     let own = profile.join("Logs").join("main.log");
     let file = if !own.exists() && profile == places.default_profile {
         places.shared_log.clone()
     } else {
         own
     };
-    let text = read_part(&file, 8 * 1024 * 1024, true);
 
+    // Claude rotates main.log into main1.log, main2.log, … but a second running
+    // instance keeps appending to the file it already had open, so a rotated file
+    // can hold recent lines. Read them all (oldest first) and order by the
+    // timestamp each line starts with; the sort is stable, so ties keep file order.
+    let mut texts = Vec::new();
+    let mut budget = LOG_BUDGET;
+    for f in log_files(&file) {
+        let mut t = read_part(&f, budget, true);
+        budget = budget.saturating_sub(t.len() as u64);
+        if budget == 0 {
+            // The budget ran out inside this file, so its first line is cut, and a
+            // cut line has no timestamp to sort by.
+            t = t
+                .split_once('\n')
+                .map(|(_, rest)| rest.to_owned())
+                .unwrap_or_default();
+            texts.push(t);
+            break;
+        }
+        texts.push(t);
+    }
+    let all: Vec<&str> = texts.iter().rev().flat_map(|t| lines(t)).collect();
+    let stamp = |l: &str| l.get(..19).unwrap_or_default().to_owned();
+
+    let mut found: Vec<(String, String, String)> = all
+        .iter()
+        .filter_map(|l| {
+            let m = MAP_RE.captures(l)?;
+            Some((stamp(l), m[2].to_owned(), m[1].to_owned()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut mappings: Vec<(String, String)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    for m in MAP_RE.captures_iter(&text) {
-        let (local, cli) = (m[1].to_owned(), m[2].to_owned());
+    for (_, cli, local) in found {
         match at.get(&cli) {
             Some(&i) => mappings[i].1 = local,
             None => {
@@ -313,11 +375,12 @@ fn read_log(profile: &Path, places: &Places) -> Log {
         }
     }
 
-    let failures = lines(&text)
-        .into_iter()
+    let mut failures: Vec<Failure> = all
+        .iter()
         .filter_map(|l| FAIL_RE.captures(l))
         .map(|m| Failure {
             at: m[1].to_owned(),
+            session: m[2].to_owned(),
             // The log escapes newlines inside a message; the first line is the reason.
             reason: m[3]
                 .split("\\n")
@@ -328,11 +391,19 @@ fn read_log(profile: &Path, places: &Places) -> Log {
                 .collect(),
         })
         .collect();
+    failures.sort_by(|a, b| a.at.cmp(&b.at));
+
+    let deleted = all
+        .iter()
+        .filter_map(|l| DELETED_RE.captures(l))
+        .map(|m| m[1].to_owned())
+        .collect();
 
     let exists = file.exists();
     Log {
         mappings,
         failures,
+        deleted,
         file,
         exists,
     }
@@ -517,13 +588,19 @@ impl Scan {
     }
 }
 
+/// `elsewhere` is every session id indexed by the *other* accounts: the shared log
+/// mixes all accounts' lines, and an id another account owns is not this one's.
 fn scan_account(
     account: &Account,
+    entries: &[Entry],
+    elsewhere: &HashSet<&str>,
     transcripts: &HashMap<String, PathBuf>,
     places: &Places,
 ) -> (Log, Vec<Orphan>) {
-    let log = read_log(&account.dir, places);
-    let entries = index_entries(&account.dir);
+    let mut log = read_log(&account.dir, places);
+    // The shared log holds other accounts' save failures too.
+    log.failures
+        .retain(|f| !elsewhere.contains(f.session.as_str()));
     let known: HashSet<&str> = entries
         .iter()
         .filter_map(|e| e.cli_session_id.as_deref())
@@ -541,6 +618,14 @@ fn scan_account(
         .iter()
         .filter(|(cli, local)| {
             !known.contains(cli.as_str()) && !known_local.contains(local.as_str())
+        })
+        // ponytail: a mapping in no account's index cannot be attributed, so it
+        // stays with the default profile. Ceiling: a session another account lost
+        // before it was ever indexed shows up here; needs an account id in the log.
+        .filter(|(cli, local)| {
+            !elsewhere.contains(cli.as_str())
+                && !elsewhere.contains(local.as_str())
+                && !log.deleted.contains(local)
         })
         // A mapping whose transcript is already gone has nothing to restore from.
         .filter_map(|(cli, local)| {
@@ -574,10 +659,20 @@ fn scan_account(
 
 pub fn scan(accounts: &[Account], backup_root: &Path, places: &Places) -> Scan {
     let transcripts = transcript_index(&places.projects);
+    let indexed: Vec<Vec<Entry>> = accounts.iter().map(|a| index_entries(&a.dir)).collect();
     let accounts = accounts
         .iter()
-        .map(|a| {
-            let (log, orphans) = scan_account(a, &transcripts, places);
+        .enumerate()
+        .map(|(i, a)| {
+            let elsewhere: HashSet<&str> = indexed
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, es)| es)
+                .flat_map(|e| [e.session_id.as_deref(), e.cli_session_id.as_deref()])
+                .flatten()
+                .collect();
+            let (log, orphans) = scan_account(a, &indexed[i], &elsewhere, &transcripts, places);
             let storage = storage_health(&a.dir);
             let failures = log.failures.last().map(|last| Failures {
                 count: log.failures.len(),
@@ -610,6 +705,11 @@ pub fn scan(accounts: &[Account], backup_root: &Path, places: &Places) -> Scan {
 ///
 /// titleSource MUST be "user". The app clears any title whose source is not
 /// "user" when it loads the entry — a rebuilt session would come back untitled.
+///
+/// Permissions are never carried over or guessed wider than a fresh session's:
+/// "default" asks before acting, and chromePermissionMode is left out (real
+/// entries in plan mode have none). Model and effort come from the transcript,
+/// else from the namespace's most recently written entry.
 pub fn rebuild(account: &Account, orphan: &Orphan) -> Result<PathBuf, String> {
     let ns = target_namespace(&account.dir).ok_or(
         "This profile has no session index yet. Open the account in Claude once, then try again.",
@@ -623,7 +723,18 @@ pub fn rebuild(account: &Account, orphan: &Orphan) -> Result<PathBuf, String> {
         .to_string_lossy()
         .into_owned();
     let cwd = orphan.cwd.clone().unwrap_or(home);
-    let entry = serde_json::json!({
+    let newest: Value = read_dir(&ns.dir)
+        .filter(|f| is_entry(&name(f)))
+        .max_by(|a, b| {
+            ms(a.metadata().and_then(|m| m.modified()))
+                .total_cmp(&ms(b.metadata().and_then(|m| m.modified())))
+        })
+        .and_then(|f| std::fs::read(f.path()).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let model = orphan.model.as_deref().or(newest["model"].as_str());
+    let effort = newest["effort"].as_str().unwrap_or("high");
+    let mut entry = serde_json::json!({
         "sessionId": orphan.local_id,
         "cliSessionId": orphan.cli_session_id,
         "cwd": cwd,
@@ -631,20 +742,21 @@ pub fn rebuild(account: &Account, orphan: &Orphan) -> Result<PathBuf, String> {
         "lastFocusedAt": orphan.last_activity_at.round() as i64,
         "createdAt": orphan.created_at.round() as i64,
         "lastActivityAt": orphan.last_activity_at.round() as i64,
-        "model": orphan.model.as_deref().unwrap_or("claude-opus-5"),
-        "effort": "high",
+        "effort": effort,
         "isArchived": false,
         "title": orphan.title,
         "titleSource": "user",
-        "permissionMode": "auto",
+        "permissionMode": "default",
         "remoteMcpServersConfig": [],
-        "chromePermissionMode": "skip_all_permission_checks",
         "completedTurns": 0,
         "alwaysAllowedReasons": [],
         "sessionPermissionUpdates": [],
         "classifierSummaryEnabled": true,
         "spawnSeed": {}
     });
+    if let Some(m) = model {
+        entry["model"] = m.into();
+    }
     std::fs::create_dir_all(&ns.dir).map_err(|e| e.to_string())?;
     std::fs::write(
         &dest,
@@ -853,6 +965,74 @@ mod tests {
             summary.latest.unwrap().as_str() > "2026-01-01",
             "the fresh one survives the rotation"
         );
+    }
+
+    #[test]
+    fn another_accounts_session_in_the_shared_log_is_not_reported_for_the_default() {
+        // Accounts started under --user-data-dir all write to the one shared log.
+        let f = Fixture::new();
+        let other = "99999999-2222-3333-4444-555555555555";
+        let log = std::fs::read_to_string(&f.places.shared_log).unwrap();
+        std::fs::write(
+            &f.places.shared_log,
+            format!("{log}2026-08-12 10:02:00 [info] Mapping internal session local_def to CLI session {other}\n\
+                     2026-08-12 10:03:00 [error] Failed to save session local_def: ENOSPC: no space left on device\n"),
+        )
+        .unwrap();
+        std::fs::copy(
+            f.places.projects.join(format!("proj/{CLI_ID}.jsonl")),
+            f.places.projects.join(format!("proj/{other}.jsonl")),
+        )
+        .unwrap();
+        let alt = f
+            .root
+            .join("Support/Claude-Unopened/claude-code-sessions/a/o");
+        std::fs::create_dir_all(&alt).unwrap();
+        std::fs::write(
+            alt.join("local_def.json"),
+            format!("{{\"sessionId\":\"local_def\",\"cliSessionId\":\"{other}\"}}"),
+        )
+        .unwrap();
+        let main = f.find("default");
+        assert!(main.failures.is_none(), "nor is its save failure");
+        let orphans = main.orphans;
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(
+            orphans[0].local_id, "local_abc",
+            "only the unattributable one"
+        );
+    }
+
+    #[test]
+    fn a_deliberately_deleted_session_is_not_reported_as_lost() {
+        let f = Fixture::new();
+        let log = std::fs::read_to_string(&f.places.shared_log).unwrap();
+        std::fs::write(
+            &f.places.shared_log,
+            format!("{log}2026-08-12 11:00:00 [info] Deleted session local_abc\n"),
+        )
+        .unwrap();
+        assert_eq!(f.find("default").orphans.len(), 0);
+    }
+
+    #[test]
+    fn mappings_in_a_rotated_log_are_found() {
+        let f = Fixture::new();
+        let rotated = f.places.shared_log.with_file_name("main1.log");
+        std::fs::rename(&f.places.shared_log, rotated).unwrap();
+        std::fs::write(&f.places.shared_log, "2026-08-13 09:00:00 [info] started\n").unwrap();
+        assert_eq!(f.find("default").orphans.len(), 1);
+    }
+
+    #[test]
+    fn a_rebuilt_entry_never_skips_permission_checks() {
+        let f = Fixture::new();
+        let orphan = f.find("default").orphans.remove(0);
+        let account = crate::store::new_account("Main", f.places.default_profile.clone());
+        let file = rebuild(&account, &orphan).unwrap();
+        let raw = std::fs::read_to_string(file).unwrap();
+        assert!(!raw.contains("skip_all_permission_checks"));
+        assert!(!raw.contains("\"auto\""));
     }
 
     #[test]

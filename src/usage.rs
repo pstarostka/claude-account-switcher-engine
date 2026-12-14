@@ -23,6 +23,13 @@ use std::time::SystemTime;
 pub const FIVE_HOURS: i64 = 5 * 60 * 60 * 1000;
 pub const ONE_WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Claude samples every 5 minutes (15 once its plan-usage menu has been shut for
+/// half an hour), and stops altogether if that menu was not opened within the
+/// last 24 hours. An hour is at least four missed samples: past that the file
+/// is not lagging, Claude has stopped writing, and the figures say nothing
+/// about now.
+pub const STALE_AFTER: i64 = 60 * 60 * 1000;
+
 #[derive(Clone, Copy)]
 struct Sample {
     at: i64,
@@ -34,6 +41,8 @@ struct Sample {
 pub struct Usage {
     pub at: i64,
     pub age: i64,
+    /// Older than [`STALE_AFTER`]: shown as "no recent reading", not as a figure.
+    pub stale: bool,
     pub fh: u8,
     pub sd: u8,
 }
@@ -77,6 +86,7 @@ fn as_of_now(s: Sample) -> Usage {
     Usage {
         at: s.at,
         age,
+        stale: age > STALE_AFTER,
         fh: if age >= FIVE_HOURS { 0 } else { s.fh },
         sd: if age >= ONE_WEEK { 0 } else { s.sd },
     }
@@ -126,6 +136,19 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((u.fh, u.sd), (42, 7));
+    }
+
+    #[test]
+    fn a_reading_is_stale_once_claude_has_clearly_stopped_sampling() {
+        let at = |age| {
+            read(&profile(
+                serde_json::json!([{ "t": now_ms() - age, "u": { "fh": 5, "sd": 5 } }]),
+            ))
+            .unwrap()
+            .stale
+        };
+        assert!(!at(STALE_AFTER - 60_000));
+        assert!(at(STALE_AFTER + 60_000));
     }
 
     #[test]

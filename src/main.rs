@@ -1007,7 +1007,7 @@ fn apply_presentation(app: &AppHandle) {
 
 // ------------------------------------------------------------ health watch ---
 
-// A scan costs ~50 ms, so checking every couple of minutes is free. The point is
+// A scan costs a few hundred ms, so checking every couple of minutes is cheap. The point is
 // latency: the failure this catches is invisible while the app runs, so the gap
 // between "it started failing" and "you were told" is the whole value.
 // CLAUDE_ACCOUNTS_WATCH_MS shortens this for testing.
